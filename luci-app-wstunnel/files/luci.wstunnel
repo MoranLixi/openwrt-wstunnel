@@ -1,0 +1,57 @@
+#!/bin/sh
+# rpcd plugin for luci-app-wstunnel
+# Exposes status / logs / start / stop / restart over ubus as object "luci.wstunnel"
+
+. /usr/share/libubox/jshn.sh
+
+INIT="/etc/init.d/wstunnel"
+
+case "$1" in
+	list)
+		# Method signatures: value types are inferred from the sample values.
+		echo '{ "status": {}, "logs": { "lines": 200 }, "start": {}, "stop": {}, "restart": {} }'
+	;;
+
+	call)
+		case "$2" in
+			status)
+				pid=$(pidof wstunnel 2>/dev/null | awk '{print $1}')
+				enabled=$(uci -q get wstunnel.server.enabled 2>/dev/null)
+				[ -n "$enabled" ] || enabled=$(uci -q get wstunnel.@wstunnel[0].enabled 2>/dev/null)
+				[ -n "$enabled" ] || enabled=0
+
+				json_init
+				[ -n "$pid" ] && json_add_string running "1" || json_add_string running "0"
+				json_add_string pid "${pid:-0}"
+				json_add_string enabled "$enabled"
+				json_dump
+			;;
+
+			logs)
+				read -r input
+				lines=200
+				if [ -n "$input" ]; then
+					json_load "$input"
+					json_get_var lines lines
+				fi
+				case "$lines" in
+					''|*[!0-9]*) lines=200 ;;
+				esac
+				[ "$lines" -gt 1000 ] 2>/dev/null && lines=1000
+
+				json_init
+				json_add_string output "$(logread 2>/dev/null | tail -n "$lines")"
+				json_dump
+			;;
+
+			start|stop|restart)
+				"$INIT" "$2" >/dev/null 2>&1
+				rc=$?
+				json_init
+				json_add_string code "$rc"
+				[ "$rc" -eq 0 ] && json_add_string success "1" || json_add_string success "0"
+				json_dump
+			;;
+		esac
+	;;
+esac

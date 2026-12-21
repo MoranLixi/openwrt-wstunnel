@@ -85,9 +85,15 @@ jobs:
     - name: Install build dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y build-essential git wget tar zstd xz-utils \
+        sudo apt-get install -y build-essential coreutils git wget tar zstd xz-utils \
           python3 python3-dev python3-setuptools swig \
           file gawk gettext libelf-dev libssl-dev rsync unzip
+
+    - name: Verify host tools
+      run: |
+        echo "PATH=$PATH"
+        command -v install && install --version | head -n 1 || true
+        command -v ginstall && ginstall --version | head -n 1 || true
 
     - name: Download OpenWrt SDK (${{ matrix.format }})
       run: |
@@ -110,8 +116,13 @@ jobs:
         # 如果有 LICENSE 也复制
         cp $GITHUB_WORKSPACE/LICENSE sdk/package/wstunnel/ 2>/dev/null || true
 
+        # 网页管理插件（LuCI App）
+        mkdir -p sdk/package/luci-app-wstunnel
+        cp -r $GITHUB_WORKSPACE/luci-app-wstunnel/. sdk/package/luci-app-wstunnel/
+
         echo "=== Package contents ==="
         ls -la sdk/package/wstunnel/
+        ls -la sdk/package/luci-app-wstunnel/
 
     - name: Update feeds
       run: |
@@ -128,16 +139,21 @@ jobs:
         if [ "${{ matrix.format }}" = "apk" ]; then
           echo "CONFIG_USE_APK=y" >> .config
         fi
-        make defconfig
-        make package/wstunnel/compile V=99
+        # 23.05 SDK 的 GNU install 宿主自检在部分 runner 上会误报，
+        # 用 FORCE=1 跳过自检（宿主依赖已由上面的步骤安装）
+        make defconfig FORCE=1
+        make package/wstunnel/compile V=99 FORCE=1
+        make package/luci-app-wstunnel/compile V=99 FORCE=1
         echo "=== Built packages ==="
-        find bin/packages -name 'wstunnel*' -type f -print
+        find bin/packages -type f \( -name 'wstunnel*' -o -name 'luci-app-wstunnel*' \) -print
 
     - name: Upload ${{ matrix.format }} artifact
       uses: actions/upload-artifact@v4
       with:
         name: wstunnel-${{ matrix.format }}-${{ needs.check-version.outputs.version }}
-        path: sdk/bin/packages/*/*/wstunnel*.${{ matrix.format }}
+        path: |
+          sdk/bin/packages/*/*/wstunnel*.${{ matrix.format }}
+          sdk/bin/packages/*/*/luci-app-wstunnel*.${{ matrix.format }}
         if-no-files-found: error
 
   release:
@@ -162,17 +178,14 @@ jobs:
           name: wstunnel-apk-${{ needs.check-version.outputs.version }}
           path: ./apk-files
 
-      - name: Locate packages
-        id: pkg
+      - name: Verify packages
         run: |
-          IPK=$(find ./ipk-files -name '*.ipk' | head -n 1)
-          APK=$(find ./apk-files -name '*.apk' | head -n 1)
-          echo "Found IPK: $IPK"
-          echo "Found APK: $APK"
-          [ -n "$IPK" ] || { echo "IPK not found"; exit 1; }
-          [ -n "$APK" ] || { echo "APK not found"; exit 1; }
-          echo "ipk=$IPK" >> $GITHUB_OUTPUT
-          echo "apk=$APK" >> $GITHUB_OUTPUT
+          echo "=== IPK files ==="
+          find ./ipk-files -type f -name '*.ipk' -print
+          echo "=== APK files ==="
+          find ./apk-files -type f -name '*.apk' -print
+          [ "$(find ./ipk-files -type f -name '*.ipk' | wc -l)" -ge 2 ] || { echo "IPK packages missing"; exit 1; }
+          [ "$(find ./apk-files -type f -name '*.apk' | wc -l)" -ge 2 ] || { echo "APK packages missing"; exit 1; }
 
       - name: Create Release and Upload packages
         uses: softprops/action-gh-release@v2
@@ -180,11 +193,12 @@ jobs:
           tag_name: v${{ needs.check-version.outputs.version }}
           name: "wstunnel for OpenWrt v${{ needs.check-version.outputs.version }} (aarch64_cortex-a53)"
           body: |
-            - `wstunnel_*.ipk` — 适用于 OpenWrt 24.10 及更早版本（opkg）
-            - `wstunnel-*.apk` — 适用于 OpenWrt 25.12 及以上版本（apk）
+            - `wstunnel_*.ipk` / `luci-app-wstunnel_*.ipk` — OpenWrt 24.10 及更早（opkg）
+            - `wstunnel-*.apk` / `luci-app-wstunnel-*.apk` — OpenWrt 25.12 及以上（apk）
+            - 网页管理：安装 wstunnel 主体后，再安装对应格式的 luci-app-wstunnel，在 LuCI「服务 → WSTunnel」中修改端口、查看状态和日志
           files: |
-            ${{ steps.pkg.outputs.ipk }}
-            ${{ steps.pkg.outputs.apk }}
+            ./ipk-files/*.ipk
+            ./apk-files/*.apk
           make_latest: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

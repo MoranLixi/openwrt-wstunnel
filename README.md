@@ -1,6 +1,6 @@
 ﻿# wstunnel for OpenWrt (aarch64)
 
-为 OpenWrt 打包的 wstunnel 服务端安装包，目标架构 aarch64_cortex-a53，**同时提供 IPK 与 APK 两种格式**。
+为 OpenWrt 打包的 wstunnel 服务端安装包，目标架构 aarch64_cortex-a53，**同时提供 IPK 与 APK 两种格式**，并提供可在 LuCI 网页后台管理的前端插件。
 
 本仓库通过 GitHub Actions 自动跟踪上游 erebe/wstunnel 的最新 Release，自动更新版本号、编译 IPK/APK 并发布到 Releases。
 
@@ -10,6 +10,7 @@
 - 基于 OpenWrt SDK 编译，aarch64_cortex-a53 架构
 - 提供 procd 风格的 init.d 启动脚本（/etc/init.d/wstunnel）
 - 提供 UCI 配置文件（/etc/config/wstunnel）
+- **网页管理**：独立 `luci-app-wstunnel` 插件，可在 LuCI「服务 → WSTunnel」修改监听端口、查看服务状态、启停服务和查看日志
 - CI 每天检查上游版本，有新版本时自动更新 PKG_VERSION 并重新编译发布
 - 也可手动触发编译
 
@@ -17,13 +18,17 @@
 
 ```text
 .
-├── Makefile
+├── Makefile                 # wstunnel 主体包
 ├── files/
 │   └── etc/
 │       ├── config/
 │       │   └── wstunnel
 │       └── init.d/
 │           └── wstunnel
+├── luci-app-wstunnel/        # LuCI 网页管理插件
+│   ├── Makefile
+│   ├── files/                # 菜单、ACL、rpcd 后端
+│   └── htdocs/               # JS 前端视图
 └── .github/
     └── workflows/
         └── build.yml
@@ -34,7 +39,9 @@
 | 格式 | 适用系统 | 包管理器 | 安装命令 |
 | --- | --- | --- | --- |
 | `wstunnel_*.ipk` | OpenWrt 24.10 及更早 | opkg | `opkg install /tmp/wstunnel_*.ipk` |
+| `luci-app-wstunnel_*.ipk` | OpenWrt 24.10 及更早 | opkg | `opkg install /tmp/luci-app-wstunnel_*.ipk` |
 | `wstunnel-*.apk` | OpenWrt 25.12 及以上 | apk | `apk add --allow-untrusted /tmp/wstunnel-*.apk` |
+| `luci-app-wstunnel-*.apk` | OpenWrt 25.12 及以上 | apk | `apk add --allow-untrusted /tmp/luci-app-wstunnel-*.apk` |
 
 > 包格式由 SDK 决定，不是 Makefile 里的开关：OpenWrt 25.12 起默认 `CONFIG_USE_APK=y`，因此 `.apk` 由 25.12 SDK 编译、`.ipk` 由 23.05 SDK 编译。同一份 Makefile 无需改动，CI 用两套 SDK 并行构建。
 
@@ -60,7 +67,20 @@ ssh root@192.168.1.1
 apk add --allow-untrusted /tmp/wstunnel-*.apk
 ```
 
+需要网页管理时，再把同格式的 `luci-app-wstunnel` 包一起上传安装（它依赖 `luci-base`，不依赖 wstunnel 主体，但只有主体安装后配置才有意义）。
+
 提示：用本地文件路径安装 apk 时，该包会被写入 `/etc/apk/world` 并锁定当前版本，`apk upgrade` 不会自动升级它；需升级时重新执行上面的 `apk add` 命令即可。可先运行 `opkg --version` 或 `apk --version` 判断路由器使用哪种包管理器。
+
+## 网页管理
+
+安装 `luci-app-wstunnel` 后，在 LuCI 后台进入「服务 → WSTunnel」，可以查看和修改：
+
+- **服务状态**：运行中/已停止、PID、是否开机启用，支持启动、停止、重启
+- **配置修改**：监听协议（ws/wss）、监听地址、监听端口、secret、restrict-to、日志级别、TLS 证书与私钥
+- **端口修改**：直接填写「端口」字段，保存时会自动重组 `listen_addr`（例如 `wss://0.0.0.0:443`）
+- **日志**：显示最近 200 条 `logread` 输出，可手动刷新
+
+保存并应用会写入 UCI 配置并重启 wstunnel 服务。网页管理通过 rpcd 插件 `luci.wstunnel` 提供后端接口，权限由 `/usr/share/rpcd/acl.d/luci-app-wstunnel.json` 限定，只开放 wstunnel 配置及上述几个操作。该插件使用 menu.d + JS 视图方式实现，兼容 OpenWrt 23.05 / 24.10 / 25.12。
 
 ## 配置
 
@@ -97,8 +117,9 @@ logread -e wstunnel
 - 每天 06:00 (UTC) 定时检查上游最新 tag，有变化则自动更新并编译发布
 - 手动触发：Actions 页面 Run workflow
 - 构建矩阵并行跑两套 SDK：`23.05.5` 产出 IPK，`25.12.7` 产出 APK
+- 每套 SDK 同时编译 `wstunnel` 主体包与 `luci-app-wstunnel` 网页管理包
 
-发布时以 v<版本号> 作为 tag 创建 GitHub Release，并同时附带编译好的 IPK 和 APK。
+发布时以 v<版本号> 作为 tag 创建 GitHub Release，并同时附带编译好的 IPK 和 APK（各含主体包与网页管理包）。
 
 ## 手动编译
 
@@ -113,12 +134,14 @@ mkdir sdk && tar -xJf openwrt-sdk-*.tar.xz -C sdk --strip-components=1
 mkdir -p sdk/package/wstunnel
 cp Makefile sdk/package/wstunnel/
 cp -r files sdk/package/wstunnel/
+cp -r luci-app-wstunnel sdk/package/
 cd sdk
 ./scripts/feeds update -a
 ./scripts/feeds install -a
 make defconfig
 make package/wstunnel/compile V=99
-# 产物：sdk/bin/packages/*/*/wstunnel*.ipk
+make package/luci-app-wstunnel/compile V=99
+# 产物：sdk/bin/packages/*/*/wstunnel*.ipk 与 luci-app-wstunnel*.ipk
 ```
 
 ```
@@ -128,12 +151,14 @@ mkdir sdk-apk && tar -I zstd -xf openwrt-sdk-*.tar.zst -C sdk-apk --strip-compon
 mkdir -p sdk-apk/package/wstunnel
 cp Makefile sdk-apk/package/wstunnel/
 cp -r files sdk-apk/package/wstunnel/
+cp -r luci-app-wstunnel sdk-apk/package/
 cd sdk-apk
 ./scripts/feeds update -a
 ./scripts/feeds install -a
 make defconfig
 make package/wstunnel/compile V=99
-# 产物：sdk-apk/bin/packages/*/*/wstunnel*.apk
+make package/luci-app-wstunnel/compile V=99
+# 产物：sdk-apk/bin/packages/*/*/wstunnel*.apk 与 luci-app-wstunnel*.apk
 ```
 
 ## 注意事项

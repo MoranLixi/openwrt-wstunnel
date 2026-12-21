@@ -1,0 +1,17 @@
+{
+	"luci-app-wstunnel": {
+		"description": "Grant access to wstunnel configuration, status and logs",
+		"read": {
+			"ubus": {
+				"luci.wstunnel": [ "status", "logs" ]
+			},
+			"uci": [ "wstunnel" ]
+		},
+		"write": {
+			"ubus": {
+				"luci.wstunnel": [ "start", "stop", "restart" ]
+			},
+			"uci": [ "wstunnel" ]
+		}
+	}
+}
