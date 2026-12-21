@@ -4,12 +4,24 @@
 # NOTE: intentionally uses plain shell + printf to emit JSON and does NOT rely on
 #       /usr/share/libubox/jshn.sh, which is a separate package on newer OpenWrt
 #       (24.10+/26.x) and may be absent. This keeps the plugin loadable everywhere.
+#
+# rpcd invokes this script with a restricted environment, so set PATH explicitly
+# and resolve the core utilities to absolute paths. Without this, uci/pidof/awk/
+# logread silently fail (stderr discarded), yielding all-zero status and empty logs.
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-/usr/sbin:/usr/bin:/sbin:/bin}
+
+UCI=$(command -v uci 2>/dev/null || echo /sbin/uci)
+PIDOF=$(command -v pidof 2>/dev/null || echo /bin/pidof)
+LOGREAD=$(command -v logread 2>/dev/null || echo /sbin/logread)
+AWK=$(command -v awk 2>/dev/null || echo /usr/bin/awk)
+GREP=$(command -v grep 2>/dev/null || echo /bin/grep)
 
 INIT="/etc/init.d/wstunnel"
 
 # Escape a stream of text into a valid JSON string value (handles \, " and newlines).
 json_escape() {
-	awk 'BEGIN { ORS="" } {
+	"$AWK" 'BEGIN { ORS="" } {
 		gsub(/\\/, "\\\\");
 		gsub(/"/, "\\\"");
 		if (NR > 1) printf "\\n";
@@ -26,9 +38,10 @@ case "$1" in
 	call)
 		case "$2" in
 			status)
-				pid=$(pidof wstunnel 2>/dev/null | awk '{print $1}')
-				enabled=$(uci -q get wstunnel.server.enabled 2>/dev/null)
-				[ -n "$enabled" ] || enabled=$(uci -q get wstunnel.@wstunnel[0].enabled 2>/dev/null)
+				pid=$("$PIDOF" wstunnel 2>/dev/null | "$AWK" '{print $1}')
+				[ -n "$pid" ] || pid=$(cat /var/run/wstunnel.pid 2>/dev/null)
+				enabled=$("$UCI" -q get wstunnel.server.enabled 2>/dev/null)
+				[ -n "$enabled" ] || enabled=$("$UCI" -q get wstunnel.@wstunnel[0].enabled 2>/dev/null)
 				[ -n "$enabled" ] || enabled=0
 				if [ -n "$pid" ]; then running=1; else running=0; fi
 				printf '{"running":"%s","pid":"%s","enabled":"%s"}\n' \
@@ -39,7 +52,7 @@ case "$1" in
 				read -r input
 				lines=200
 				if [ -n "$input" ]; then
-					n=$(printf '%s' "$input" | sed -n 's/.*"lines"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
+					n=$(printf '%s' "$input" | "$AWK" 'match($0, /"lines"[[:space:]]*:[[:space:]]*[0-9]+/) { s=substr($0, RSTART, RLENGTH); gsub(/[^0-9]/, "", s); print s }')
 					[ -n "$n" ] && lines="$n"
 				fi
 				case "$lines" in
@@ -47,7 +60,21 @@ case "$1" in
 				esac
 				[ "$lines" -gt 1000 ] 2>/dev/null && lines=1000
 
-				output=$(logread 2>/dev/null | tail -n "$lines" | json_escape)
+				# OpenWrt's standard log interface is logread: it reads logd's
+				# RAM ring buffer over ubus, which contains kernel + all syslog.
+				# Use its built-in regexp filter (-e) to select wstunnel's own
+				# entries server-side. procd tags captured stdout/stderr with the
+				# service name + pid, i.e. "wstunnel[pid]:". Match the tag rather
+				# than a URL substring, so LuCI login lines (.../services/wstunnel)
+				# are not mistaken for wstunnel logs.
+				FILTER='wstunnel\[[0-9]+\]:|[[:space:]]wstunnel:|procd.*wstunnel'
+				if "$LOGREAD" -e "$FILTER" -l "$lines" >/dev/null 2>&1; then
+					raw=$("$LOGREAD" -e "$FILTER" -l "$lines" 2>/dev/null)
+				else
+					# Fallback for logread variants without -e (e.g. syslog-ng)
+					raw=$("$LOGREAD" -l "$lines" 2>/dev/null | "$GREP" -iE "$FILTER" | tail -n "$lines")
+				fi
+				output=$(printf '%s' "$raw" | json_escape)
 				printf '{"output":"%s"}\n' "$output"
 			;;
 

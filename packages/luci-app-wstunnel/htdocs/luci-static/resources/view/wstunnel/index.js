@@ -1,27 +1,21 @@
 'use strict';
 'require view';
-'require dom';
+'require form';
 'require uci';
 'require rpc';
 'require ui';
 
-var E = dom.E;
-
-var callStatus = rpc.declare({
-	object: 'luci.wstunnel',
-	method: 'status',
-	expect: { running: '0', pid: '0', enabled: '0' }
-});
-
-var callLogs = rpc.declare({
-	object: 'luci.wstunnel',
-	method: 'logs',
-	expect: { output: '' }
-});
+// 不声明 expect：让 ubus 返回值原样透传，避免类型强制转换导致的值丢失。
+var callStatus = rpc.declare({ object: 'luci.wstunnel', method: 'status' });
+var callLogs = rpc.declare({ object: 'luci.wstunnel', method: 'logs' });
 
 var callStart = rpc.declare({ object: 'luci.wstunnel', method: 'start', expect: { code: '0' } });
 var callStop = rpc.declare({ object: 'luci.wstunnel', method: 'stop', expect: { code: '0' } });
 var callRestart = rpc.declare({ object: 'luci.wstunnel', method: 'restart', expect: { code: '0' } });
+
+var wm = null;
+var statusBox = null;
+var logBox = null;
 
 function parseAddr(addr) {
 	var m = /^([a-z]+):\/\/([^:]+):(\d+)$/.exec(addr || '');
@@ -30,163 +24,202 @@ function parseAddr(addr) {
 	return { scheme: m[1], host: m[2], port: m[3] };
 }
 
-function field(label, node, hint) {
-	return E('div', { class: 'cbi-rowstyle-1' }, [
-		E('label', { class: 'cbi-label' }, label),
-		node,
-		hint ? E('div', { class: 'cbi-help' }, hint) : null
+function setContent(node, children) {
+	while (node.firstChild)
+		node.removeChild(node.firstChild);
+	(Array.isArray(children) ? children : [ children ]).forEach(function (c) {
+		if (c != null)
+			node.appendChild(c);
+	});
+}
+
+function rewriteAddr(section_id, part, value) {
+	var a = parseAddr(uci.get('wstunnel', section_id, 'listen_addr'));
+	a[part] = value;
+	uci.set('wstunnel', section_id, 'listen_addr', a.scheme + '://' + a.host + ':' + a.port);
+}
+
+// 给“虚拟字段”装上读写方法：它们不对应独立的 UCI 项，
+// 而是从 listen_addr 拆出协议/主机/端口，保存时再重组回去。
+function virtualAddrField(o, part) {
+	o.cfgvalue = function (section_id) {
+		return parseAddr(uci.get('wstunnel', section_id, 'listen_addr'))[part];
+	};
+	o.write = function (section_id, value) {
+		rewriteAddr(section_id, part, value);
+	};
+}
+
+function showStatus(st) {
+	st = st || {};
+	// 若 RPC 调用失败，把错误显示出来，便于定位（而不是静默显示全 0）
+	if (st.__error) {
+		setContent(statusBox, E('div', { 'style': 'color:#c00' },
+			'状态读取失败: ' + st.__error));
+		return;
+	}
+	var running = String(st.running) === '1';
+	var badge = E('span', {
+		'class': 'label',
+		'style': 'font-weight:bold;color:' + (running ? '#2e8b57' : '#c00')
+	}, running ? '运行中' : '已停止');
+	setContent(statusBox, [
+		E('div', {}, [
+			'状态: ', badge,
+			'   |   PID: ' + (st.pid || '0'),
+			'   |   开机启用: ' + (String(st.enabled) === '1' ? '是' : '否')
+		])
 	]);
 }
 
-function selectNode(name, values, current) {
-	return E('select', { name: name, class: 'cbi-input' }, values.map(function (v) {
-		return E('option', { value: v, selected: v === current ? 'selected' : null }, v);
-	}));
+function refreshStatus() {
+	return callStatus().then(showStatus).catch(function (e) {
+		showStatus({ __error: String(e) });
+	});
+}
+
+function formatLogs(res) {
+	res = res || {};
+	if (res.__error)
+		return '日志读取失败: ' + res.__error;
+	var out = res.output || '';
+	return out || '（暂无 wstunnel 日志。服务产生连接或报错后才会记录。）';
+}
+
+function refreshLogs() {
+	return callLogs({ lines: 200 }).then(function (res) {
+		logBox.textContent = formatLogs(res);
+	}).catch(function (e) {
+		logBox.textContent = '日志读取失败: ' + String(e);
+	});
+}
+
+function notify(title, message) {
+	ui.showModal(title, [ E('p', {}, message) ]);
+}
+
+function runAction(call, okMessage) {
+	return call().then(function (res) {
+		var ok = res.code === '0' || res.code === 0;
+		notify(ok ? '成功' : '错误', ok ? okMessage : '操作失败，请查看日志。');
+		return refreshStatus();
+	}).catch(function (e) {
+		notify('错误', String(e));
+	});
 }
 
 return view.extend({
 	load: function () {
+		// 单个 RPC 失败不应拖垮整个页面：把错误带回视图显示，便于定位
 		return Promise.all([
 			uci.load('wstunnel'),
-			callStatus(),
-			callLogs({ lines: 200 })
+			callStatus().catch(function (e) { return { __error: String(e) }; }),
+			callLogs({ lines: 200 }).catch(function (e) { return { output: '', __error: String(e) }; })
 		]);
 	},
 
 	render: function (data) {
 		var status = data[1] || {};
 		var logData = data[2] || {};
-		var cfg = uci.get('wstunnel', 'server') || {};
-		var addr = parseAddr(cfg.listen_addr);
 
-		var enabled = E('input', { type: 'checkbox', name: 'enabled', class: 'cbi-input' });
-		enabled.checked = (cfg.enabled === '1');
+		// 配置表单用 form.Map 渲染，自动套用当前 LuCI 主题样式
+		wm = new form.Map('wstunnel', 'WSTunnel', '配置 wstunnel 服务端，查看运行状态与日志。');
+		var s = wm.section(form.TypedSection, 'wstunnel', '服务端配置');
+		s.anonymous = true;
 
-		var scheme = selectNode('scheme', ['wss', 'ws'], addr.scheme);
-		var host = E('input', { type: 'text', name: 'host', class: 'cbi-input', value: addr.host });
-		var port = E('input', { type: 'number', name: 'port', class: 'cbi-input', min: 1, max: 65535, value: addr.port });
-		var secret = E('input', { type: 'text', name: 'secret', class: 'cbi-input', value: cfg.secret || '' });
-		var restrict = E('input', { type: 'text', name: 'restrict_to', class: 'cbi-input', value: cfg.restrict_to || '' });
-		var level = selectNode('log_level', ['TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR', 'OFF'], cfg.log_level || 'INFO');
-		var cert = E('input', { type: 'text', name: 'tls_certificate', class: 'cbi-input', value: cfg.tls_certificate || '' });
-		var key = E('input', { type: 'text', name: 'tls_private_key', class: 'cbi-input', value: cfg.tls_private_key || '' });
+		var o = s.option(form.Flag, 'enabled', '启用');
+		o.default = '0';
 
-		var statusBox = E('div', { class: 'cbi-section' });
-		var logBox = E('pre', { class: 'wstunnel-logbox' });
-		logBox.style.cssText = 'max-height:360px;overflow:auto;background:#f5f5f5;padding:8px;white-space:pre-wrap;word-break:break-all';
-		logBox.textContent = logData.output || '';
+		o = s.option(form.ListValue, 'scheme', '协议');
+		o.value('wss', 'wss (TLS)');
+		o.value('ws', 'ws');
+		o.default = 'wss';
+		virtualAddrField(o, 'scheme');
 
-		function showStatus(st) {
-			statusBox.innerHTML = '';
-			var running = st.running === '1' || st.running === 1 || st.running === true;
-			var badge = E('span', { style: 'font-weight:bold;color:' + (running ? '#2e8b57' : '#c00') },
-				running ? _('Running') : _('Stopped'));
-			statusBox.appendChild(E('div', {}, [
-				_('Status') + ': ', badge,
-				E('span', {}, '   |   PID: ' + (st.pid || '0')),
-				E('span', {}, '   |   ' + _('Enabled') + ': ' +
-					(st.enabled === '1' ? _('Yes') : _('No')))
-			]));
-		}
-		showStatus(status);
+		o = s.option(form.Value, 'host', '监听地址');
+		o.default = '0.0.0.0';
+		o.rmempty = false;
+		virtualAddrField(o, 'host');
 
-		function refreshStatus() {
-			return callStatus().then(function (res) { showStatus(res); });
-		}
+		o = s.option(form.Value, 'port', '端口');
+		o.default = '443';
+		o.rmempty = false;
+		virtualAddrField(o, 'port');
 
-		function refreshLogs() {
-			return callLogs({ lines: 200 }).then(function (res) {
-				logBox.textContent = res.output || '';
-			});
-		}
+		o = s.option(form.Value, 'secret', '密钥', 'WebSocket 升级路径前缀');
 
-		function notify(title, message) {
-			ui.showModal(title, [ E('p', {}, message) ]);
-		}
+		o = s.option(form.Value, 'restrict_to', '转发目标', '格式 host:port，多个以空格分隔');
 
-		function runAction(call, okMessage) {
-			return call().then(function (res) {
-				var ok = res.code === '0' || res.code === 0;
-				notify(ok ? _('Success') : _('Error'), ok ? okMessage : _('Command failed, please check the logs.'));
-				return refreshStatus();
-			}).catch(function (e) {
-				notify(_('Error'), String(e));
-			});
-		}
+		o = s.option(form.ListValue, 'log_level', '日志级别');
+		o.value('TRACE');
+		o.value('DEBUG');
+		o.value('INFO');
+		o.value('WARN');
+		o.value('ERROR');
+		o.value('OFF');
+		o.default = 'INFO';
 
-		var saveBtn = E('button', { type: 'button', class: 'cbi-button cbi-button-apply' }, _('Save & Apply'));
-		saveBtn.addEventListener('click', function () {
-			var p = port.value.trim();
-			if (!/^\d+$/.test(p) || Number(p) < 1 || Number(p) > 65535) {
-				notify(_('Error'), _('Port must be a number between 1 and 65535.'));
-				return;
-			}
-			var listenAddr = scheme.value + '://' + (host.value.trim() || '0.0.0.0') + ':' + p;
+		o = s.option(form.Value, 'tls_certificate', 'TLS 证书');
 
-			uci.set('wstunnel', 'server', 'enabled', enabled.checked ? '1' : '0');
-			uci.set('wstunnel', 'server', 'listen_addr', listenAddr);
-			uci.set('wstunnel', 'server', 'secret', secret.value.trim());
-			uci.set('wstunnel', 'server', 'restrict_to', restrict.value.trim());
-			uci.set('wstunnel', 'server', 'log_level', level.value);
-			uci.set('wstunnel', 'server', 'tls_certificate', cert.value.trim());
-			uci.set('wstunnel', 'server', 'tls_private_key', key.value.trim());
+		o = s.option(form.Value, 'tls_private_key', 'TLS 私钥');
 
-			uci.save('wstunnel').then(function () {
+		o = s.option(form.Button, 'save_restart', '保存并重启', '保存配置并重启服务使配置生效');
+		o.inputstyle = 'apply';
+		o.onclick = function () {
+			return wm.save().then(function () {
 				return callRestart();
 			}).then(function () {
-				notify(_('Success'), _('Configuration saved and service restarted.'));
 				return refreshStatus();
-			}).catch(function (e) {
-				notify(_('Error'), String(e));
 			});
-		});
+		};
 
-		var restartBtn = E('button', { type: 'button', class: 'cbi-button cbi-button-action' }, _('Restart'));
-		restartBtn.addEventListener('click', function () {
-			runAction(callRestart, _('Service restarted.'));
-		});
-
-		var startBtn = E('button', { type: 'button', class: 'cbi-button cbi-button-action' }, _('Start'));
-		startBtn.addEventListener('click', function () {
-			runAction(callStart, _('Service started.'));
-		});
-
-		var stopBtn = E('button', { type: 'button', class: 'cbi-button cbi-button-negative' }, _('Stop'));
-		stopBtn.addEventListener('click', function () {
-			runAction(callStop, _('Service stopped.'));
-		});
-
-		var statusRefreshBtn = E('button', { type: 'button', class: 'cbi-button' }, _('Refresh'));
-		statusRefreshBtn.addEventListener('click', function () { refreshStatus(); });
-
-		var logRefreshBtn = E('button', { type: 'button', class: 'cbi-button' }, _('Refresh logs'));
-		logRefreshBtn.addEventListener('click', function () { refreshLogs(); });
-
-		return E('div', { class: 'container' }, [
-			E('h2', {}, _('WSTunnel Server')),
-			E('div', { class: 'cbi-section' }, [
-				E('h3', {}, _('Service status')),
-				statusBox,
-				E('div', { style: 'margin-top:8px' }, [ statusRefreshBtn, ' ', startBtn, ' ', stopBtn, ' ', restartBtn ])
-			]),
-			E('div', { class: 'cbi-section' }, [
-				E('h3', {}, _('Configuration')),
-				field(_('Enable'), enabled),
-				field(_('Protocol'), scheme),
-				field(_('Listen address'), host, _('Usually 0.0.0.0')),
-				field(_('Port'), port, _('1 - 65535, e.g. 443')),
-				field(_('Secret'), secret, _('WebSocket upgrade path prefix')),
-				field(_('Restrict to'), restrict, _('host:port, space separated for multiple targets')),
-				field(_('Log level'), level),
-				field(_('TLS certificate'), cert),
-				field(_('TLS private key'), key),
-				E('div', { style: 'margin-top:10px' }, [ saveBtn ])
-			]),
-			E('div', { class: 'cbi-section' }, [
-				E('h3', {}, _('Logs')),
-				logRefreshBtn,
-				logBox
+		// 状态区（标准 cbi-section 样式）
+		statusBox = E('div');
+		showStatus(status);
+		var statusSection = E('div', { 'class': 'cbi-section' }, [
+			E('h3', {}, '服务状态'),
+			statusBox,
+			E('div', { 'style': 'margin-top:8px' }, [
+				E('button', {
+					'class': 'cbi-button cbi-button-action',
+					'click': function () { return runAction(callStart, '服务已启动'); }
+				}, '启动'),
+				' ',
+				E('button', {
+					'class': 'cbi-button cbi-button-negative',
+					'click': function () { return runAction(callStop, '服务已停止'); }
+				}, '停止'),
+				' ',
+				E('button', {
+					'class': 'cbi-button cbi-button-action',
+					'click': function () { return runAction(callRestart, '服务已重启'); }
+				}, '重启'),
+				' ',
+				E('button', {
+					'class': 'cbi-button',
+					'click': function () { return refreshStatus(); }
+				}, '刷新')
 			])
 		]);
+
+		// 日志区（标准 cbi-section 样式）
+		logBox = E('pre', {
+			'style': 'max-height:360px;overflow:auto;background:#f5f5f5;padding:8px;white-space:pre-wrap;word-break:break-all'
+		});
+		logBox.textContent = formatLogs(logData);
+		var logSection = E('div', { 'class': 'cbi-section' }, [
+			E('h3', {}, 'WSTunnel 日志'),
+			E('div', { 'style': 'margin-bottom:8px' }, [
+				E('button', {
+					'class': 'cbi-button',
+					'click': function () { return refreshLogs(); }
+				}, '刷新日志')
+			]),
+			logBox
+		]);
+
+		return wm.render().then(function (mapEl) {
+			return E('div', {}, [ statusSection, mapEl, logSection ]);
+		});
 	}
 });
