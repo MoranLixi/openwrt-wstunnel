@@ -188,14 +188,21 @@ jobs:
           name: wstunnel-apk-${{ needs.check-version.outputs.version }}
           path: ./apk-files
 
-      - name: Verify packages
+      - name: Flatten and verify packages
         run: |
+          # upload-artifact@v4 会保留包在 SDK 内的相对目录（如 aarch64_cortex-a53/base/、
+          # aarch64_cortex-a53/luci/），下载后包位于子目录；而 softprops 的 files glob
+          # 只匹配顶层，因此先把子目录里的包平铺到顶层。
+          find ./ipk-files -mindepth 2 -type f -name '*.ipk' -exec mv -t ./ipk-files/ {} +
+          find ./apk-files -mindepth 2 -type f -name '*.apk' -exec mv -t ./apk-files/ {} +
           echo "=== IPK files ==="
-          find ./ipk-files -type f -name '*.ipk' -print
+          find ./ipk-files -maxdepth 1 -type f -name '*.ipk' -print
           echo "=== APK files ==="
-          find ./apk-files -type f -name '*.apk' -print
-          [ "$(find ./ipk-files -type f -name '*.ipk' | wc -l)" -ge 2 ] || { echo "IPK packages missing"; exit 1; }
-          [ "$(find ./apk-files -type f -name '*.apk' | wc -l)" -ge 2 ] || { echo "APK packages missing"; exit 1; }
+          find ./apk-files -maxdepth 1 -type f -name '*.apk' -print
+          [ "$(find ./ipk-files -maxdepth 1 -type f -name '*.ipk' | wc -l)" -ge 2 ] || { echo "IPK packages missing"; exit 1; }
+          [ "$(find ./apk-files -maxdepth 1 -type f -name '*.apk' | wc -l)" -ge 2 ] || { echo "APK packages missing"; exit 1; }
+          echo "=== Flattened tree ==="
+          ls -la ./ipk-files ./apk-files
 
       - name: Create Release and Upload packages
         uses: softprops/action-gh-release@v2

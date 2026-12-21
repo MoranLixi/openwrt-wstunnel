@@ -1,10 +1,21 @@
 #!/bin/sh
 # rpcd plugin for luci-app-wstunnel
 # Exposes status / logs / start / stop / restart over ubus as object "luci.wstunnel"
-
-. /usr/share/libubox/jshn.sh
+# NOTE: intentionally uses plain shell + printf to emit JSON and does NOT rely on
+#       /usr/share/libubox/jshn.sh, which is a separate package on newer OpenWrt
+#       (24.10+/26.x) and may be absent. This keeps the plugin loadable everywhere.
 
 INIT="/etc/init.d/wstunnel"
+
+# Escape a stream of text into a valid JSON string value (handles \, " and newlines).
+json_escape() {
+	awk 'BEGIN { ORS="" } {
+		gsub(/\\/, "\\\\");
+		gsub(/"/, "\\\"");
+		if (NR > 1) printf "\\n";
+		printf "%s", $0;
+	}'
+}
 
 case "$1" in
 	list)
@@ -19,38 +30,32 @@ case "$1" in
 				enabled=$(uci -q get wstunnel.server.enabled 2>/dev/null)
 				[ -n "$enabled" ] || enabled=$(uci -q get wstunnel.@wstunnel[0].enabled 2>/dev/null)
 				[ -n "$enabled" ] || enabled=0
-
-				json_init
-				[ -n "$pid" ] && json_add_string running "1" || json_add_string running "0"
-				json_add_string pid "${pid:-0}"
-				json_add_string enabled "$enabled"
-				json_dump
+				if [ -n "$pid" ]; then running=1; else running=0; fi
+				printf '{"running":"%s","pid":"%s","enabled":"%s"}\n' \
+					"$running" "${pid:-0}" "$enabled"
 			;;
 
 			logs)
 				read -r input
 				lines=200
 				if [ -n "$input" ]; then
-					json_load "$input"
-					json_get_var lines lines
+					n=$(printf '%s' "$input" | sed -n 's/.*"lines"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
+					[ -n "$n" ] && lines="$n"
 				fi
 				case "$lines" in
 					''|*[!0-9]*) lines=200 ;;
 				esac
 				[ "$lines" -gt 1000 ] 2>/dev/null && lines=1000
 
-				json_init
-				json_add_string output "$(logread 2>/dev/null | tail -n "$lines")"
-				json_dump
+				output=$(logread 2>/dev/null | tail -n "$lines" | json_escape)
+				printf '{"output":"%s"}\n' "$output"
 			;;
 
 			start|stop|restart)
 				"$INIT" "$2" >/dev/null 2>&1
 				rc=$?
-				json_init
-				json_add_string code "$rc"
-				[ "$rc" -eq 0 ] && json_add_string success "1" || json_add_string success "0"
-				json_dump
+				if [ "$rc" -eq 0 ]; then success=1; else success=0; fi
+				printf '{"code":"%s","success":"%s"}\n' "$rc" "$success"
 			;;
 		esac
 	;;

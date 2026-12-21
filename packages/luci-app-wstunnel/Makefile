@@ -39,4 +39,15 @@ define Package/$(PKG_NAME)/install
 	$(INSTALL_DATA) ./htdocs/luci-static/resources/view/wstunnel/index.js $(1)/www/luci-static/resources/view/wstunnel/index.js
 endef
 
+define Package/$(PKG_NAME)/postinst
+#!/bin/sh
+# Reload rpcd so it picks up the new luci.wstunnel plugin executable.
+if [ -x /etc/init.d/rpcd ]; then
+	/etc/init.d/rpcd restart >/dev/null 2>&1 || service rpcd restart >/dev/null 2>&1
+elif command -v service >/dev/null 2>&1; then
+	service rpcd restart >/dev/null 2>&1
+fi
+exit 0
+endef
+
 $(eval $(call BuildPackage,$(PKG_NAME)))

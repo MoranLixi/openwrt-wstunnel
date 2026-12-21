@@ -86,7 +86,26 @@ apk add --allow-untrusted /tmp/wstunnel-*.apk
 - **端口修改**：直接填写「端口」字段，保存时会自动重组 `listen_addr`（例如 `wss://0.0.0.0:443`）
 - **日志**：显示最近 200 条 `logread` 输出，可手动刷新
 
-保存并应用会写入 UCI 配置并重启 wstunnel 服务。网页管理通过 rpcd 插件 `luci.wstunnel` 提供后端接口，权限由 `/usr/share/rpcd/acl.d/luci-app-wstunnel.json` 限定，只开放 wstunnel 配置及上述几个操作。该插件使用 menu.d + JS 视图方式实现，兼容 OpenWrt 23.05 / 24.10 / 25.12。
+保存并应用会写入 UCI 配置并重启 wstunnel 服务。网页管理通过 rpcd 插件 `luci.wstunnel` 提供后端接口，权限由 `/usr/share/rpcd/acl.d/luci-app-wstunnel.json` 限定，只开放 wstunnel 配置及上述几个操作。该插件使用 menu.d + JS 视图方式实现，兼容 OpenWrt 23.05 / 24.10 / 25.12。安装包带有 postinst 脚本，安装后会自动重启 rpcd 注册 ubus 对象。
+
+### 故障排查：网页报错 `RPC call to luci.wstunnel/status failed: -32000 Object not found`
+
+这个错误表示 rpcd 没有注册 `luci.wstunnel` 后端对象。在路由器 SSH 里依次检查：
+
+```sh
+# 1) 确认脚本存在且可执行（应为 -rwxr-xr-x）
+ls -l /usr/libexec/rpcd/luci.wstunnel
+chmod +x /usr/libexec/rpcd/luci.wstunnel
+
+# 2) 重启 rpcd 让它重新扫描并注册插件
+/etc/init.d/rpcd restart
+
+# 3) 确认对象已注册（应列出 luci.wstunnel 及其方法）
+ubus list luci.wstunnel
+ubus -v list luci.wstunnel
+```
+
+若 `ubus list` 能看到 `luci.wstunnel` 再刷新网页即可。旧版本安装包没有 postinst，手动安装后需要执行上面的第 2 步；升级到带 postinst 的新包后会自动完成。
 
 ## 配置
 
