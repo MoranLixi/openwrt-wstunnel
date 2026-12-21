@@ -20,12 +20,29 @@ GREP=$(command -v grep 2>/dev/null || echo /bin/grep)
 INIT="/etc/init.d/wstunnel"
 
 # Escape a stream of text into a valid JSON string value (handles \, " and newlines).
+# NOTE: do NOT use gsub()/printf-format escapes here. Busybox awk re-interprets
+# backslashes in both the gsub replacement and the printf format string, so
+# `printf "\\n"` emits a REAL newline (0x0a) inside the JSON value -> invalid
+# JSON -> rpcd replies "Unknown error". Build the escaped value character by
+# character and always emit it via `printf "%s", ...` (parameter, never format).
 json_escape() {
-	"$AWK" 'BEGIN { ORS="" } {
-		gsub(/\\/, "\\\\");
-		gsub(/"/, "\\\"");
-		if (NR > 1) printf "\\n";
-		printf "%s", $0;
+	"$AWK" '
+	BEGIN { ORS = ""; BS = "\\" }
+	{
+		s = $0
+		out = ""
+		for (i = 1; i <= length(s); i++) {
+			c = substr(s, i, 1)
+			if (c == BS)
+				out = out BS BS
+			else if (c == "\"")
+				out = out BS "\""
+			else
+				out = out c
+		}
+		if (NR > 1)
+			printf "%s", BS "n"
+		printf "%s", out
 	}'
 }
 
@@ -60,19 +77,18 @@ case "$1" in
 				esac
 				[ "$lines" -gt 1000 ] 2>/dev/null && lines=1000
 
-				# OpenWrt's standard log interface is logread: it reads logd's
-				# RAM ring buffer over ubus, which contains kernel + all syslog.
-				# Use its built-in regexp filter (-e) to select wstunnel's own
-				# entries server-side. procd tags captured stdout/stderr with the
-				# service name + pid, i.e. "wstunnel[pid]:". Match the tag rather
-				# than a URL substring, so LuCI login lines (.../services/wstunnel)
-				# are not mistaken for wstunnel logs.
-				FILTER='wstunnel\[[0-9]+\]:|[[:space:]]wstunnel:|procd.*wstunnel'
-				if "$LOGREAD" -e "$FILTER" -l "$lines" >/dev/null 2>&1; then
-					raw=$("$LOGREAD" -e "$FILTER" -l "$lines" 2>/dev/null)
-				else
-					# Fallback for logread variants without -e (e.g. syslog-ng)
-					raw=$("$LOGREAD" -l "$lines" 2>/dev/null | "$GREP" -iE "$FILTER" | tail -n "$lines")
+				# Filter the FULL stream, then take the last N entries.
+				# IMPORTANT: never use `logread -l N` here. -l truncates to the
+				# last N raw lines BEFORE filtering, so with noisy kernel logs
+				# (e.g. br-lan warnings) the wstunnel lines get pushed out and
+				# the filtered result is empty.
+				# procd tags captured stdout/stderr as "wstunnel[pid]:", so match
+				# that tag to avoid unrelated lines such as LuCI logins that
+				# merely contain ".../services/wstunnel" in the URL.
+				raw=$("$LOGREAD" 2>/dev/null | "$GREP" -E 'wstunnel\[[0-9]+\]:' | tail -n "$lines")
+				if [ -z "$raw" ]; then
+					# Broader fallback: any line mentioning wstunnel.
+					raw=$("$LOGREAD" 2>/dev/null | "$GREP" -i 'wstunnel' | tail -n "$lines")
 				fi
 				output=$(printf '%s' "$raw" | json_escape)
 				printf '{"output":"%s"}\n' "$output"
