@@ -1,4 +1,4 @@
-name: Build OpenWrt IPK for wstunnel (aarch64)
+name: Build OpenWrt packages for wstunnel (aarch64, IPK + APK)
 
 on:
   push:
@@ -60,6 +60,15 @@ jobs:
     # 手动/推送时始终编译；定时触发时只有版本变化才编译
     if: github.event_name != 'schedule' || needs.check-version.outputs.changed == 'true'
     runs-on: ubuntu-latest
+    # 包格式由 SDK 决定：23.05.x 的 opkg 产出 .ipk，25.12 起的 apk 产出 .apk
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - format: ipk
+            sdk_url: https://downloads.openwrt.org/releases/23.05.5/targets/sunxi/cortexa53/openwrt-sdk-23.05.5-sunxi-cortexa53_gcc-12.3.0_musl.Linux-x86_64.tar.xz
+          - format: apk
+            sdk_url: https://downloads.openwrt.org/releases/25.12.7/targets/sunxi/cortexa53/openwrt-sdk-25.12.7-sunxi-cortexa53_gcc-14.3.0_musl.Linux-x86_64.tar.zst
 
     steps:
     - name: Checkout code
@@ -73,23 +82,34 @@ jobs:
         # 删除可能引起循环的旧 SDK 目录
         rm -rf sdk
 
-    - name: Download OpenWrt SDK
+    - name: Install build dependencies
       run: |
-        SDK_URL="https://downloads.openwrt.org/releases/23.05.5/targets/sunxi/cortexa53/openwrt-sdk-23.05.5-sunxi-cortexa53_gcc-12.3.0_musl.Linux-x86_64.tar.xz"
-        wget -O sdk.tar.xz $SDK_URL
+        sudo apt-get update
+        sudo apt-get install -y build-essential git wget tar zstd xz-utils \
+          python3 python3-dev python3-setuptools swig \
+          file gawk gettext libelf-dev libssl-dev rsync unzip
+
+    - name: Download OpenWrt SDK (${{ matrix.format }})
+      run: |
+        SDK_URL="${{ matrix.sdk_url }}"
+        wget -O sdk.tar "$SDK_URL"
         mkdir sdk
-        tar -xJf sdk.tar.xz -C sdk --strip-components=1    
+        case "$SDK_URL" in
+          *.tar.zst) tar -I zstd -xf sdk.tar -C sdk --strip-components=1 ;;
+          *.tar.xz)  tar -xJf sdk.tar -C sdk --strip-components=1 ;;
+          *) echo "Unsupported SDK archive: $SDK_URL"; exit 1 ;;
+        esac
 
     - name: Copy package to SDK
       run: |
         # 直接复制，不使用软链接，且不复制 .git 目录
         mkdir -p sdk/package/wstunnel
         # 只复制必要的文件：Makefile 和 files 目录
-        cp -r $GITHUB_WORKSPACE/Makefile sdk/package/wstunnel/
+        cp $GITHUB_WORKSPACE/Makefile sdk/package/wstunnel/
         cp -r $GITHUB_WORKSPACE/files sdk/package/wstunnel/ 2>/dev/null || true
         # 如果有 LICENSE 也复制
-        cp -r $GITHUB_WORKSPACE/LICENSE sdk/package/wstunnel/ 2>/dev/null || true
-        
+        cp $GITHUB_WORKSPACE/LICENSE sdk/package/wstunnel/ 2>/dev/null || true
+
         echo "=== Package contents ==="
         ls -la sdk/package/wstunnel/
 
@@ -99,26 +119,31 @@ jobs:
         ./scripts/feeds update -a
         ./scripts/feeds install -a
 
-    - name: Build package
+    - name: Build package (${{ matrix.format }})
       env:
         TERM: linux
       run: |
         cd sdk
+        # 25.12 SDK 默认已启用 apk，这里显式写入以避免 SDK 变体差异
+        if [ "${{ matrix.format }}" = "apk" ]; then
+          echo "CONFIG_USE_APK=y" >> .config
+        fi
         make defconfig
         make package/wstunnel/compile V=99
+        echo "=== Built packages ==="
+        find bin/packages -name 'wstunnel*' -type f -print
 
-    - name: Upload IPK artifact
+    - name: Upload ${{ matrix.format }} artifact
       uses: actions/upload-artifact@v4
       with:
-        name: wstunnel-aarch64-${{ needs.check-version.outputs.version }}
-        path: sdk/bin/packages/*/*/wstunnel*.ipk
+        name: wstunnel-${{ matrix.format }}-${{ needs.check-version.outputs.version }}
+        path: sdk/bin/packages/*/*/wstunnel*.${{ matrix.format }}
         if-no-files-found: error
 
-  # 新增的发布任务
   release:
     needs: [check-version, build]
     if: |
-      always() && 
+      always() &&
       needs.build.result == 'success' &&
       (github.event_name != 'schedule' || needs.check-version.outputs.changed == 'true')
     runs-on: ubuntu-latest
@@ -128,22 +153,38 @@ jobs:
       - name: Download IPK artifact
         uses: actions/download-artifact@v4
         with:
-          name: wstunnel-aarch64-${{ needs.check-version.outputs.version }}
+          name: wstunnel-ipk-${{ needs.check-version.outputs.version }}
           path: ./ipk-files
 
-      - name: Locate IPK
-        id: ipk
+      - name: Download APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: wstunnel-apk-${{ needs.check-version.outputs.version }}
+          path: ./apk-files
+
+      - name: Locate packages
+        id: pkg
         run: |
           IPK=$(find ./ipk-files -name '*.ipk' | head -n 1)
-          echo "Found: $IPK"
-          echo "path=$IPK" >> $GITHUB_OUTPUT
+          APK=$(find ./apk-files -name '*.apk' | head -n 1)
+          echo "Found IPK: $IPK"
+          echo "Found APK: $APK"
+          [ -n "$IPK" ] || { echo "IPK not found"; exit 1; }
+          [ -n "$APK" ] || { echo "APK not found"; exit 1; }
+          echo "ipk=$IPK" >> $GITHUB_OUTPUT
+          echo "apk=$APK" >> $GITHUB_OUTPUT
 
-      - name: Create Release and Upload IPK
+      - name: Create Release and Upload packages
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ needs.check-version.outputs.version }}
           name: "wstunnel for OpenWrt v${{ needs.check-version.outputs.version }} (aarch64_cortex-a53)"
-          files: ${{ steps.ipk.outputs.path }}
+          body: |
+            - `wstunnel_*.ipk` — 适用于 OpenWrt 24.10 及更早版本（opkg）
+            - `wstunnel-*.apk` — 适用于 OpenWrt 25.12 及以上版本（apk）
+          files: |
+            ${{ steps.pkg.outputs.ipk }}
+            ${{ steps.pkg.outputs.apk }}
           make_latest: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
