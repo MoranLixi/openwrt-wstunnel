@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   check-version:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.ver.outputs.version }}
       changed: ${{ steps.ver.outputs.changed }}
@@ -32,14 +32,15 @@ jobs:
       - name: Compare with Makefile
         id: ver
         run: |
-          CURRENT=$(grep '^PKG_VERSION:=' Makefile | cut -d= -f2 | tr -d ' ')
+          PKG_MAKEFILE=packages/wstunnel/Makefile
+          CURRENT=$(grep '^PKG_VERSION:=' "$PKG_MAKEFILE" | cut -d= -f2 | tr -d ' ')
           LATEST='${{ steps.upstream.outputs.latest }}'
           echo "current=$CURRENT latest=$LATEST"
           if [ -z "$LATEST" ] || [ "$LATEST" = "null" ]; then
             echo "changed=false" >> $GITHUB_OUTPUT
             echo "version=$CURRENT" >> $GITHUB_OUTPUT
           elif [ "$LATEST" != "$CURRENT" ]; then
-            sed -i "s/^PKG_VERSION:=.*/PKG_VERSION:=$LATEST/" Makefile
+            sed -i "s/^PKG_VERSION:=.*/PKG_VERSION:=$LATEST/" "$PKG_MAKEFILE"
             echo "changed=true" >> $GITHUB_OUTPUT
             echo "version=$LATEST" >> $GITHUB_OUTPUT
           else
@@ -59,7 +60,7 @@ jobs:
     needs: check-version
     # 手动/推送时始终编译；定时触发时只有版本变化才编译
     if: github.event_name != 'schedule' || needs.check-version.outputs.changed == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # 包格式由 SDK 决定：23.05.x 的 opkg 产出 .ipk，25.12 起的 apk 产出 .apk
     strategy:
       fail-fast: false
@@ -89,11 +90,25 @@ jobs:
           python3 python3-dev python3-setuptools swig \
           file gawk gettext libelf-dev libssl-dev rsync unzip
 
-    - name: Verify host tools
+    - name: Verify and fix host tools
       run: |
+        echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
         echo "PATH=$PATH"
         command -v install && install --version | head -n 1 || true
-        command -v ginstall && ginstall --version | head -n 1 || true
+        # Ubuntu 26.04 起 /usr/bin/install 可能是 Rust 版 uutils，输出不含 "GNU"，
+        # 会导致 OpenWrt 23.05 SDK 的 prereq 自检失败。若检测到则切换回 GNU coreutils。
+        if ! install --version 2>&1 | grep -q GNU; then
+          echo "install is not GNU coreutils (uutils?), switching to GNU coreutils..."
+          sudo apt-get install -y coreutils-from-gnu || true
+          sudo apt-get remove -y coreutils-from-uutils 2>/dev/null || true
+          if command -v ginstall >/dev/null 2>&1 && ginstall --version 2>&1 | grep -q GNU; then
+            # 让 GNU 版本在后续 make 中优先被找到
+            GNUDIR="$(dirname "$(command -v ginstall)")"
+            sudo ln -sf "$(command -v ginstall)" "$GNUDIR/install"
+          fi
+        fi
+        echo "--- after fix ---"
+        install --version | head -n 1
 
     - name: Download OpenWrt SDK (${{ matrix.format }})
       run: |
@@ -108,17 +123,12 @@ jobs:
 
     - name: Copy package to SDK
       run: |
-        # 直接复制，不使用软链接，且不复制 .git 目录
-        mkdir -p sdk/package/wstunnel
-        # 只复制必要的文件：Makefile 和 files 目录
-        cp $GITHUB_WORKSPACE/Makefile sdk/package/wstunnel/
-        cp -r $GITHUB_WORKSPACE/files sdk/package/wstunnel/ 2>/dev/null || true
-        # 如果有 LICENSE 也复制
+        # 两个包都位于 packages/ 下，各自自包含，直接整体复制（不复制 .git）
+        mkdir -p sdk/package/wstunnel sdk/package/luci-app-wstunnel
+        cp -r $GITHUB_WORKSPACE/packages/wstunnel/. sdk/package/wstunnel/
+        cp -r $GITHUB_WORKSPACE/packages/luci-app-wstunnel/. sdk/package/luci-app-wstunnel/
+        # 如果有 LICENSE 也复制到主体包
         cp $GITHUB_WORKSPACE/LICENSE sdk/package/wstunnel/ 2>/dev/null || true
-
-        # 网页管理插件（LuCI App）
-        mkdir -p sdk/package/luci-app-wstunnel
-        cp -r $GITHUB_WORKSPACE/luci-app-wstunnel/. sdk/package/luci-app-wstunnel/
 
         echo "=== Package contents ==="
         ls -la sdk/package/wstunnel/
@@ -162,7 +172,7 @@ jobs:
       always() &&
       needs.build.result == 'success' &&
       (github.event_name != 'schedule' || needs.check-version.outputs.changed == 'true')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:

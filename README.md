@@ -18,21 +18,27 @@
 
 ```text
 .
-├── Makefile                 # wstunnel 主体包
-├── files/
-│   └── etc/
-│       ├── config/
-│       │   └── wstunnel
-│       └── init.d/
-│           └── wstunnel
-├── luci-app-wstunnel/        # LuCI 网页管理插件
-│   ├── Makefile
-│   ├── files/                # 菜单、ACL、rpcd 后端
-│   └── htdocs/               # JS 前端视图
-└── .github/
-    └── workflows/
-        └── build.yml
+├── packages/
+│   ├── wstunnel/             # wstunnel 主体包（自包含）
+│   │   ├── Makefile
+│   │   └── files/
+│   │       └── etc/
+│   │           ├── config/
+│   │           │   └── wstunnel
+│   │           └── init.d/
+│   │               └── wstunnel
+│   └── luci-app-wstunnel/    # LuCI 网页管理插件（自包含）
+│       ├── Makefile
+│       ├── files/            # 菜单、ACL、rpcd 后端
+│       └── htdocs/           # JS 前端视图
+├── .github/
+│   └── workflows/
+│       └── build.yml
+├── LICENSE
+└── README.md
 ```
+
+两个包都放在 `packages/` 下、各自自包含：Makefile 与它的 `files/` / `htdocs/` 在同一目录，包内 Makefile 使用相对路径引用，移动仓库时无需改动。CI 会把整个包目录复制到 SDK 的 `package/` 下编译。
 
 ## 安装包格式选择
 
@@ -131,10 +137,9 @@ logread -e wstunnel
 # 1) 编译 .ipk（OpenWrt 23.05.5 SDK）
 wget https://downloads.openwrt.org/releases/23.05.5/targets/sunxi/cortexa53/openwrt-sdk-23.05.5-sunxi-cortexa53_gcc-12.3.0_musl.Linux-x86_64.tar.xz
 mkdir sdk && tar -xJf openwrt-sdk-*.tar.xz -C sdk --strip-components=1
-mkdir -p sdk/package/wstunnel
-cp Makefile sdk/package/wstunnel/
-cp -r files sdk/package/wstunnel/
-cp -r luci-app-wstunnel sdk/package/
+mkdir -p sdk/package/wstunnel sdk/package/luci-app-wstunnel
+cp -r packages/wstunnel/. sdk/package/wstunnel/
+cp -r packages/luci-app-wstunnel/. sdk/package/luci-app-wstunnel/
 cd sdk
 ./scripts/feeds update -a
 ./scripts/feeds install -a
@@ -148,10 +153,9 @@ make package/luci-app-wstunnel/compile V=99
 # 2) 编译 .apk（OpenWrt 25.12.7 SDK，默认 CONFIG_USE_APK=y）
 wget https://downloads.openwrt.org/releases/25.12.7/targets/sunxi/cortexa53/openwrt-sdk-25.12.7-sunxi-cortexa53_gcc-14.3.0_musl.Linux-x86_64.tar.zst
 mkdir sdk-apk && tar -I zstd -xf openwrt-sdk-*.tar.zst -C sdk-apk --strip-components=1
-mkdir -p sdk-apk/package/wstunnel
-cp Makefile sdk-apk/package/wstunnel/
-cp -r files sdk-apk/package/wstunnel/
-cp -r luci-app-wstunnel sdk-apk/package/
+mkdir -p sdk-apk/package/wstunnel sdk-apk/package/luci-app-wstunnel
+cp -r packages/wstunnel/. sdk-apk/package/wstunnel/
+cp -r packages/luci-app-wstunnel/. sdk-apk/package/luci-app-wstunnel/
 cd sdk-apk
 ./scripts/feeds update -a
 ./scripts/feeds install -a
