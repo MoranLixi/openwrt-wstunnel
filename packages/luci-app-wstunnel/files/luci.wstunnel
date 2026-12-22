@@ -19,20 +19,34 @@ GREP=$(command -v grep 2>/dev/null || echo /bin/grep)
 
 INIT="/etc/init.d/wstunnel"
 
-# Escape a stream of text into a valid JSON string value (handles \, " and newlines).
+# Decode a stream of log lines into a valid JSON string value.
+# 1) Strip wstunnel's ANSI color codes (ESC '[' ... 'm') so the web UI no longer
+#    shows garbage squares. 2) Escape \, " and newlines.
 # NOTE: do NOT use gsub()/printf-format escapes here. Busybox awk re-interprets
 # backslashes in both the gsub replacement and the printf format string, so
 # `printf "\\n"` emits a REAL newline (0x0a) inside the JSON value -> invalid
-# JSON -> rpcd replies "Unknown error". Build the escaped value character by
-# character and always emit it via `printf "%s", ...` (parameter, never format).
+# JSON -> rpcd replies "Unknown error". Build the value character by character
+# and always emit it via `printf "%s", ...` (parameter, never format).
 json_escape() {
 	"$AWK" '
-	BEGIN { ORS = ""; BS = "\\" }
+	BEGIN { ORS = ""; BS = "\\"; ESC = sprintf("%c", 27) }
 	{
-		s = $0
+		# strip ANSI escape sequences (ESC [ ... m)
+		clean = ""
+		ansi = 0
+		for (i = 1; i <= length($0); i++) {
+			c = substr($0, i, 1)
+			if (c == ESC) { ansi = 1; continue }
+			if (ansi) {
+				if (c == "m") ansi = 0
+				continue
+			}
+			clean = clean c
+		}
+		# JSON-escape the cleaned line
 		out = ""
-		for (i = 1; i <= length(s); i++) {
-			c = substr(s, i, 1)
+		for (i = 1; i <= length(clean); i++) {
+			c = substr(clean, i, 1)
 			if (c == BS)
 				out = out BS BS
 			else if (c == "\"")
