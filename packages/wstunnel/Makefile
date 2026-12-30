@@ -26,6 +26,12 @@ define Package/$(PKG_NAME)/description
 	WSTunnel is a tool for tunneling traffic over WebSocket.
 endef
 
+# Register /etc/config/wstunnel as a package conffile so opkg/apk preserves it
+# on package upgrades and sysupgrade includes it when modified by the user.
+define Package/$(PKG_NAME)/conffiles
+	/etc/config/wstunnel
+endef
+
 define Build/Prepare
 	mkdir -p $(PKG_BUILD_DIR)
 	tar -xzf $(DL_DIR)/$(PKG_SOURCE) -C $(PKG_BUILD_DIR)/
@@ -35,6 +41,8 @@ endef
 define Build/Compile
 endef
 
+# Always include UCI config (and custom TLS cert/key dir) in sysupgrade backups,
+# even if the user has not modified the default config file.
 define Package/$(PKG_NAME)/install
 	$(INSTALL_DIR) $(1)/usr/bin
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/wstunnel $(1)/usr/bin/
@@ -42,6 +50,8 @@ define Package/$(PKG_NAME)/install
 	$(INSTALL_BIN) ./files/etc/init.d/wstunnel $(1)/etc/init.d/
 	$(INSTALL_DIR) $(1)/etc/config
 	$(INSTALL_CONF) ./files/etc/config/wstunnel $(1)/etc/config/
+	$(INSTALL_DIR) $(1)/lib/upgrade/keep.d
+	$(INSTALL_DATA) ./files/lib/upgrade/keep.d/wstunnel $(1)/lib/upgrade/keep.d/wstunnel
 endef
 
 $(eval $(call BuildPackage,$(PKG_NAME)))
